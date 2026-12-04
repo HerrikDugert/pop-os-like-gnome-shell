@@ -22,7 +22,6 @@ import { FirstFrames } from './first_frames.js';
 import * as movement from './movement.js';
 import * as stack from './stack.js';
 import * as add_exception from './dialog_add_exception.js';
-import * as exec from './executor.js';
 import * as dbus_service from './dbus_service.js';
 import * as scheduler from './scheduler.js';
 import { Extension } from 'resource:///org/gnome/shell/extensions/extension.js';
@@ -94,6 +93,12 @@ interface Display {
     ws: Rectangle;
 }
 
+interface DisplayTransition {
+    phase: 'settling' | 'migrating';
+    baseline: [number, Map<number, Display>];
+    reassigned: Set<Window.ShellWindow>;
+}
+
 interface Monitor extends Rectangular {
     index: number;
 }
@@ -140,8 +145,8 @@ export class Ext extends Ecs.System<ExtEvent> {
     /** The currently-loaded theme variant */
     current_style: Style = Style.Dark;
 
-    /** Set when the display configuration has been triggered for execution */
-    displays_updating: SignalID | null = null;
+    /** Active display settling or migration state */
+    private display_transition: DisplayTransition | null = null;
 
     /** Row size in snap-to-grid */
     row_size: number = 32;
@@ -470,6 +475,12 @@ export class Ext extends Ecs.System<ExtEvent> {
         this.stop_config_io();
         this.extension_timers.stop();
         this.workareas_request = null;
+        if (this.display_transition) {
+            const transition = this.display_transition;
+            this.display_transition = null;
+            for (const window of transition.reassigned) window.reassignment = false;
+            transition.reassigned.clear();
+        }
         this.first_frames.stop();
         for (const window of this.windows.values()) {
             window.stop_ui_work();
@@ -2555,6 +2566,17 @@ export class Ext extends Ecs.System<ExtEvent> {
     }
 
     auto_tile_off() {
+        this.workareas_request = null;
+        this.extension_timers?.cancel('display-workareas');
+        this.extension_timers?.cancel('display-settling');
+        this.extension_timers?.cancel('display-migrations');
+        if (this.display_transition) {
+            const transition = this.display_transition;
+            this.display_transition = null;
+            for (const window of transition.reassigned) window.reassignment = false;
+            transition.reassigned.clear();
+        }
+
         this.settings.set_edge_tiling(true);
         this.hide_all_borders();
 
@@ -2666,9 +2688,29 @@ export class Ext extends Ecs.System<ExtEvent> {
     update_display_configuration_before() { }
 
     update_display_configuration(workareas_only: boolean) {
+        const clear_reassignments = (reassigned: Set<Window.ShellWindow>) => {
+            for (const window of reassigned) {
+                window.reassignment = false;
+            }
+            reassigned.clear();
+        };
+
+        const cancel_transition = (restore_baseline: boolean) => {
+            this.extension_timers.cancel('display-settling');
+            this.extension_timers.cancel('display-migrations');
+            const transition = this.display_transition;
+            if (!transition) return;
+            this.display_transition = null;
+            clear_reassignments(transition.reassigned);
+            if (restore_baseline && transition.phase === 'settling') {
+                this.displays = transition.baseline;
+            }
+        };
+
         if (!this.events_enabled || !this.auto_tiler || sessionMode.isLocked) {
             this.workareas_request = null;
             this.extension_timers.cancel('display-workareas');
+            cancel_transition(this.events_enabled && this.auto_tiler !== null && sessionMode.isLocked);
             return;
         }
 
@@ -2682,16 +2724,20 @@ export class Ext extends Ecs.System<ExtEvent> {
         this.extension_timers.cancel('display-workareas');
 
         // Ignore the update if there are no monitors to assign to
-        if (layoutManager.monitors.length === 0) return;
+        if (layoutManager.monitors.length === 0) {
+            cancel_transition(true);
+            return;
+        }
 
         const retry_tiler = this.auto_tiler;
         const retry_forest = retry_tiler.forest;
         const generation = this.event_generation;
         const request = {};
         this.workareas_request = request;
-        const retry_current = () => this.workareas_request === request && this.events_enabled &&
-            generation === this.event_generation && this.auto_tiler === retry_tiler &&
-            retry_tiler.forest === retry_forest && !sessionMode.isLocked && layoutManager.monitors.length > 0;
+        const tiler_current = () => this.events_enabled && generation === this.event_generation &&
+            this.auto_tiler === retry_tiler && retry_tiler.forest === retry_forest &&
+            !sessionMode.isLocked && layoutManager.monitors.length > 0;
+        const retry_current = () => this.workareas_request === request && tiler_current();
 
         const primary_display = global.display.get_primary_monitor();
 
@@ -2721,7 +2767,10 @@ export class Ext extends Ecs.System<ExtEvent> {
         }
 
         if (!displays_ready() || !primary_display_ready(this)) {
-            if (this.displays_updating !== null) return;
+            if (this.display_transition !== null) {
+                this.workareas_request = null;
+                return;
+            }
             this.extension_timers.schedule('display-workareas', GLib.PRIORITY_DEFAULT, 500, () => {
                 this.register_fn(() => {
                     if (!retry_current()) return;
@@ -2736,66 +2785,72 @@ export class Ext extends Ecs.System<ExtEvent> {
 
         // Update every tree on each display with the new dimensions
         const update_tiling = () => {
-            if (!this.auto_tiler) return;
+            if (!tiler_current()) return;
 
-            for (const f of this.auto_tiler.forest.forks.values()) {
+            for (const f of retry_forest.forks.values()) {
+                if (!tiler_current()) return;
                 if (!f.is_toplevel) continue;
 
                 const display = this.monitor_work_area(f.monitor);
 
-                if (display) {
+                if (display && display.width > 0 && display.height > 0) {
                     const area = new Rect.Rectangle([display.x, display.y, display.width, display.height]);
 
                     f.smart_gapped = false;
                     f.set_area(area.clone());
-                    this.auto_tiler.update_toplevel(this, f, f.monitor, this.settings.smart_gaps());
+                    retry_tiler.update_toplevel(this, f, f.monitor, this.settings.smart_gaps());
                 }
             }
         };
 
-        type Migration = [Fork, number, Rectangle, boolean];
-
-        let migrations: Array<Migration> = new Array();
-
-        const apply_migrations = (assigned_monitors: Set<number>) => {
-            if (!migrations) return;
-
-            new exec.OnceExecutor<Migration, Migration[]>(migrations).start(
-                500,
-                ([fork, new_monitor, workspace, find_workspace]) => {
-                    let new_workspace;
-
-                    if (find_workspace) {
-                        if (assigned_monitors.has(new_monitor)) {
-                            [new_workspace] = this.find_unused_workspace(new_monitor);
-                        } else {
-                            assigned_monitors.add(new_monitor);
-                            new_workspace = 0;
-                        }
-                    } else {
-                        new_workspace = fork.workspace;
-                    }
-
-                    fork.migrate(this, forest, workspace, new_monitor, new_workspace);
-                    fork.set_ratio(fork.length() / 2);
-
-                    return true;
-                },
-                () => update_tiling(),
-            );
+        const same_monitors = (a: Map<number, Display>, b: Map<number, Display>): boolean => {
+            if (a.size !== b.size) return false;
+            for (const key of a.keys()) {
+                if (!b.has(key)) return false;
+            }
+            return true;
         };
 
-        function mark_for_reassignment(ext: Ext, fork: Ecs.Entity) {
-            for (const win of forest.iter(fork, node.NodeKind.WINDOW)) {
-                if (win.inner.kind === 2) {
-                    const entity = win.inner.entity;
-                    const window = ext.windows.get(entity);
-                    if (window) window.reassignment = true;
-                }
-            }
+        // Fetch a new list of monitors
+        const updated = new Map<number, Display>();
+
+        for (const monitor of layoutManager.monitors) {
+            const mon = monitor as Monitor;
+
+            const area = new Rect.Rectangle([mon.x, mon.y, mon.width, mon.height]);
+            const ws = this.monitor_work_area(mon.index);
+
+            updated.set(mon.index, { area, ws });
         }
 
-        const [old_primary, old_displays] = this.displays;
+        const active_transition = this.display_transition;
+
+        if (active_transition && active_transition.phase === 'migrating') {
+            if (same_monitors(this.displays[1], updated)) {
+                this.displays = [primary_display, updated];
+                return;
+            }
+            cancel_transition(false);
+        }
+
+        const settling_transition = this.display_transition;
+        const [old_primary, old_displays] = settling_transition ? settling_transition.baseline : this.displays;
+
+        if (same_monitors(old_displays, updated)) {
+            if (settling_transition) {
+                cancel_transition(false);
+            }
+            this.displays = [primary_display, updated];
+            update_tiling();
+            return;
+        }
+
+        const transition: DisplayTransition = settling_transition ?? {
+            phase: 'settling',
+            baseline: this.displays,
+            reassigned: new Set(),
+        };
+        this.display_transition = transition;
 
         const changes = new Map<number, number>();
 
@@ -2809,93 +2864,170 @@ export class Ext extends Ecs.System<ExtEvent> {
             });
         }
 
-        // Fetch a new list of monitors
-        const updated = new Map();
-
-        for (const monitor of layoutManager.monitors) {
-            const mon = monitor as Monitor;
-
-            const area = new Rect.Rectangle([mon.x, mon.y, mon.width, mon.height]);
-            const ws = this.monitor_work_area(mon.index);
-
-            updated.set(mon.index, { area, ws });
-        }
-
-        const forest = this.auto_tiler.forest;
-
-        if (old_displays.size === updated.size) {
-            update_tiling();
-
-            this.displays = [primary_display, updated];
-
-            return;
-        }
-
         this.displays = [primary_display, updated];
-
-        if (utils.map_eq(old_displays, updated)) {
-            return;
-        }
-
-        if (this.displays_updating !== null) GLib.source_remove(this.displays_updating);
-
         this.workareas_request = null;
         this.extension_timers.cancel('display-workareas');
 
-        // Delay actions in case of temporary connection loss
-        this.displays_updating = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 2000, () => {
-            (() => {
-                if (!this.auto_tiler) return;
+        const transition_valid = () => this.display_transition === transition && tiler_current();
 
-                const toplevels = new Array();
-                const assigned_monitors = new Set<number>();
-
-                for (const [old_mon, new_mon] of changes) {
-                    if (old_mon === new_mon) assigned_monitors.add(new_mon);
+        const mark_for_reassignment = (fork: Ecs.Entity): Array<Window.ShellWindow> => {
+            const windows: Array<Window.ShellWindow> = [];
+            for (const win of retry_forest.iter(fork, node.NodeKind.WINDOW)) {
+                if (win.inner.kind === 2) {
+                    const entity = win.inner.entity;
+                    const window = this.windows.get(entity);
+                    if (window) {
+                        window.reassignment = true;
+                        transition.reassigned.add(window);
+                        windows.push(window);
+                    }
                 }
+            }
+            return windows;
+        };
 
-                for (const f of forest.forks.values()) {
-                    if (f.is_toplevel) {
-                        toplevels.push(f);
+        type Migration = [Fork, number, boolean, Array<Window.ShellWindow>];
 
-                        let migration: null | [Fork, number, Rectangle, boolean] = null;
+        const apply_migrations = (migrations: Array<Migration>, assigned_monitors: Set<number>) => {
+            let index = 0;
 
-                        const displays = this.displays[1];
+            const abort_migration = () => {
+                clear_reassignments(transition.reassigned);
+                if (this.display_transition === transition) {
+                    this.display_transition = null;
+                }
+            };
 
-                        for (const [old_monitor, new_monitor] of changes) {
-                            const display = displays.get(new_monitor);
+            const finish_migrations = (current: () => boolean) => {
+                const can_tile = current() && tiler_current();
+                abort_migration();
+                if (can_tile) update_tiling();
+            };
 
-                            if (!display) continue;
+            if (!transition_valid()) {
+                abort_migration();
+                return;
+            }
 
-                            if (f.monitor === old_monitor) {
-                                f.monitor = new_monitor;
-                                f.workspace = 0;
-                                migration = [f, new_monitor, display.ws, true];
+            this.extension_timers.schedule('display-migrations', GLib.PRIORITY_DEFAULT, 500, current => {
+                try {
+                    const step_current = () => current() && tiler_current();
+                    while (index < migrations.length) {
+                        if (!step_current()) {
+                            abort_migration();
+                            return false;
+                        }
+
+                        const [fork, new_monitor, find_workspace, fork_windows] = migrations[index++];
+                        const display = this.displays[1].get(new_monitor);
+
+                        if (retry_forest.forks.get(fork.entity) !== fork || !fork.is_toplevel || !display) {
+                            for (const window of fork_windows) {
+                                window.reassignment = false;
+                                transition.reassigned.delete(window);
+                            }
+                            continue;
+                        }
+
+                        let new_workspace: number;
+
+                        if (find_workspace) {
+                            if (assigned_monitors.has(new_monitor)) {
+                                [new_workspace] = this.find_unused_workspace(new_monitor);
+                            } else {
+                                assigned_monitors.add(new_monitor);
+                                new_workspace = 0;
+                            }
+                        } else {
+                            new_workspace = fork.workspace;
+                        }
+
+                        if (!step_current()) {
+                            abort_migration();
+                            return false;
+                        }
+
+                        try {
+                            fork.migrate(this, retry_forest, display.ws.clone(), new_monitor, new_workspace);
+                        } finally {
+                            for (const window of fork_windows) {
+                                window.reassignment = false;
+                                transition.reassigned.delete(window);
                             }
                         }
 
-                        if (!migration) {
-                            const display = displays.get(f.monitor);
-                            if (display) {
-                                migration = [f, f.monitor, display.ws, false];
-                            }
+                        if (!step_current()) {
+                            abort_migration();
+                            return false;
                         }
 
-                        if (migration) {
-                            mark_for_reassignment(this, migration[0].entity);
-                            migrations.push(migration);
+                        if (retry_forest.forks.get(fork.entity) === fork && fork.is_toplevel) {
+                            fork.set_ratio(fork.length() / 2);
                         }
+
+                        return true;
+                    }
+
+                    finish_migrations(current);
+                    return false;
+                } catch (why) {
+                    abort_migration();
+                    throw why;
+                }
+            }, () => this.display_transition === transition);
+
+            if (!this.extension_timers.has('display-migrations') || !transition_valid()) {
+                this.extension_timers.cancel('display-migrations');
+                abort_migration();
+            }
+        };
+
+        // Delay actions in case of temporary connection loss
+        this.extension_timers.schedule('display-settling', GLib.PRIORITY_DEFAULT, 2000, current => {
+            if (!current()) return false;
+
+            const migrations: Array<Migration> = new Array();
+            const assigned_monitors = new Set<number>();
+
+            for (const [old_mon, new_mon] of changes) {
+                if (old_mon === new_mon) assigned_monitors.add(new_mon);
+            }
+
+            const displays = this.displays[1];
+
+            for (const f of retry_forest.forks.values()) {
+                if (!f.is_toplevel) continue;
+
+                let migration: Migration | null = null;
+
+                for (const [old_monitor, new_monitor] of changes) {
+                    const display = displays.get(new_monitor);
+
+                    if (!display) continue;
+
+                    if (f.monitor === old_monitor) {
+                        migration = [f, new_monitor, true, []];
+                        break;
                     }
                 }
 
-                apply_migrations(assigned_monitors);
+                if (!migration) {
+                    const display = displays.get(f.monitor);
+                    if (display) {
+                        migration = [f, f.monitor, false, []];
+                    }
+                }
 
-                return;
-            })();
+                if (migration) {
+                    migration[3] = mark_for_reassignment(migration[0].entity);
+                    migrations.push(migration);
+                }
+            }
 
-            this.displays_updating = null;
+            transition.phase = 'migrating';
+            apply_migrations(migrations, assigned_monitors);
             return false;
-        });
+        }, transition_valid);
     }
 
     update_scale() {

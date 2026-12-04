@@ -16,6 +16,8 @@ export class ExtensionTimers {
 
     get size(): number { return this.requests.size; }
 
+    has(key: unknown): boolean { return this.requests.has(key); }
+
     private error(why: unknown): void {
         try { this.report(why); } catch (_) { }
     }

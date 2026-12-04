@@ -9,12 +9,18 @@ function method(name) {
 }
 function erase(text) {
     return text.replace(/        type Migration = .*;\n/, '')
-        .replaceAll('new exec.OnceExecutor<Migration, Migration[]>', 'new exec.OnceExecutor')
+        .replaceAll(': () => boolean', '')
+        .replaceAll('new Map<number, Display>()', 'new Map()')
         .replaceAll('new Map<number, number>()', 'new Map()')
         .replaceAll('new Set<number>()', 'new Set()')
-        .replaceAll('migration: null | [Fork, number, Rectangle, boolean]', 'migration')
+        .replaceAll(': Set<Window.ShellWindow>', '')
+        .replaceAll(': Array<Window.ShellWindow>', '')
+        .replaceAll(': Map<number, Display>', '')
+        .replaceAll(': DisplayTransition', '')
+        .replaceAll(': Migration | null', '')
         .replaceAll(': Array<Migration>', '').replaceAll(': Set<number>', '')
-        .replaceAll(': Ecs.Entity', '').replaceAll(': Ext', '').replaceAll(': boolean', '')
+        .replaceAll(': Ecs.Entity', '').replaceAll(': Ext', '')
+        .replaceAll(': number', '').replaceAll(': boolean', '')
         .replaceAll('monitor as Monitor', 'monitor');
 }
 function fixture() {
@@ -36,7 +42,7 @@ function fixture() {
     }
     const owner = {
         events_enabled: true, event_generation: 0, ignore_display_update: false,
-        workareas_request: null, workareas_update: null, displays_updating: null,
+        workareas_request: null, workareas_update: null, display_transition: null,
         auto_tiler: { forest: { forks: new Map(), iter: () => [] } },
         displays: [0, new Map([[0, { area: new Rectangle([0, 0, 1920, 1080]), ws: new Rectangle([0, 0, 1920, 1040]) }]])],
         windows: { iter: () => [], values: () => [] }, monitors: { with() {} },
@@ -135,7 +141,7 @@ test('zero monitors before dispatch prevent enqueueing', () => {
     const f = fixture(); f.update(); f.env.monitors = []; f.tick(f.retry()); assert.equal(f.queue.length, 0);
 });
 test('the existing pending-migration readiness gate does not allocate a retry', () => {
-    const f = fixture(); f.owner.displays_updating = 999; f.update();
+    const f = fixture(); f.owner.display_transition = { phase: 'settling', baseline: f.owner.displays, reassigned: new Set() }; f.update();
     assert.equal(f.sources.size, 0); assert.equal(f.queue.length, 0); assert.deepEqual(f.removed, []);
 });
 test('ready geometry cancels a pending retry without removing an expired ID', () => {
@@ -169,8 +175,8 @@ test('the existing ignore-once workspace event preserves a legitimate pending re
     const f = fixture(); f.update(); const id = f.retry(); f.owner.ignore_display_update = true; f.update(false);
     assert.equal(f.owner.ignore_display_update, false); assert.equal(f.sources.has(id), true); f.tick(id); assert.equal(f.queue.length, 1);
 });
-test('ready topology-change scheduling stays outside this retry-only patch', () => {
+test('ready topology-change scheduling uses managed settling timer without workarea retry', () => {
     const f = fixture(); f.env.ready = true; f.owner.displays = [0, new Map()]; f.update();
     assert.equal(f.retry(), undefined); assert.equal([...f.sources.values()][0].delay, 2000);
-    assert.equal(f.owner.extension_timers.size, 0);
+    assert.equal(f.owner.extension_timers.size, 1);
 });

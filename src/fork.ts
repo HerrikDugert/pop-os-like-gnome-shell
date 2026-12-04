@@ -265,40 +265,50 @@ export class Fork {
     }
 
     migrate(ext: Ext, forest: Forest, area: Rectangle, monitor: number, workspace: number) {
-        if (ext.auto_tiler && this.is_toplevel) {
-            const primary = global.display.get_primary_monitor() === monitor;
+        if (!ext.allows_window_io() || !ext.auto_tiler || ext.auto_tiler.forest !== forest || !this.is_toplevel) return;
+        if (forest.forks.get(this.entity) !== this) return;
 
-            this.monitor = monitor;
-            this.workspace = workspace;
-            this.on_primary_display = primary;
+        const primary = global.display.get_primary_monitor() === monitor;
 
-            let blocked = new Array();
+        this.monitor = monitor;
+        this.workspace = workspace;
+        this.on_primary_display = primary;
 
-            forest.toplevel.set(forest.string_reps.get(this.entity) as string, [this.entity, [monitor, workspace]]);
+        let blocked = new Array();
+
+        try {
+            const rep = forest.string_reps.get(this.entity);
+            if (rep !== null && rep !== undefined) {
+                forest.toplevel.set(rep, [this.entity, [monitor, workspace]]);
+            }
 
             for (const child of forest.iter(this.entity)) {
                 switch (child.inner.kind) {
-                    case 1:
+                    case 1: {
                         const cfork = forest.forks.get(child.inner.entity);
                         if (!cfork) continue;
                         cfork.workspace = workspace;
                         cfork.monitor = monitor;
                         cfork.on_primary_display = primary;
                         break;
-                    case 2:
+                    }
+                    case 2: {
                         let window = ext.windows.get(child.inner.entity);
                         if (window) {
-                            ext.size_signals_block(window);
                             window.reassignment = false;
-                            window.known_workspace = workspace;
-                            window.meta.change_workspace_by_index(workspace, true);
-                            ext.monitors.insert(window.entity, [monitor, workspace]);
-                            blocked.push(window);
+                            if (window.actor_exists()) {
+                                ext.size_signals_block(window);
+                                blocked.push(window);
+                                window.known_workspace = workspace;
+                                window.meta.change_workspace_by_index(workspace, true);
+                                ext.monitors.insert(window.entity, [monitor, workspace]);
+                            }
                         }
                         break;
+                    }
                     case 3:
                         for (const entity of child.inner.entities) {
-                            let stack = ext.auto_tiler.forest.stacks.get(child.inner.idx);
+                            let stack = forest.stacks.get(child.inner.idx);
                             if (stack) {
                                 stack.workspace = workspace;
                             }
@@ -306,25 +316,32 @@ export class Fork {
                             let window = ext.windows.get(entity);
 
                             if (window) {
-                                ext.size_signals_block(window);
-                                window.known_workspace = workspace;
-                                window.meta.change_workspace_by_index(workspace, true);
-                                ext.monitors.insert(window.entity, [monitor, workspace]);
-                                blocked.push(window);
+                                window.reassignment = false;
+                                if (window.actor_exists()) {
+                                    ext.size_signals_block(window);
+                                    blocked.push(window);
+                                    window.known_workspace = workspace;
+                                    window.meta.change_workspace_by_index(workspace, true);
+                                    ext.monitors.insert(window.entity, [monitor, workspace]);
+                                }
                             }
                         }
                 }
             }
 
-            area.x += ext.gap_outer;
-            area.y += ext.gap_outer;
-            area.width -= ext.gap_outer * 2;
-            area.height -= ext.gap_outer * 2;
+            if (!ext.allows_window_io() || !ext.auto_tiler || ext.auto_tiler.forest !== forest || !this.is_toplevel) return;
+            if (forest.forks.get(this.entity) !== this) return;
 
-            this.set_area(area.clone());
-            this.measure(forest, ext, area, forest.on_record());
+            const target_area = area.clone();
+            target_area.x += ext.gap_outer;
+            target_area.y += ext.gap_outer;
+            target_area.width -= ext.gap_outer * 2;
+            target_area.height -= ext.gap_outer * 2;
+
+            this.set_area(target_area.clone());
+            this.measure(forest, ext, target_area, forest.on_record());
             forest.arrange(ext, workspace, true);
-
+        } finally {
             for (const window of blocked) {
                 ext.size_signals_unblock(window);
             }
